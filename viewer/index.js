@@ -4,6 +4,7 @@ import "./style.css";
 import { registerViewer } from "@boardgamers/protocol/viewer";
 import { ChatController } from "@boardgamers/protocol/chat";
 import { mountGame } from "./ui.js";
+import { listenPlatformUndoMessages } from "./platform-undo.js";
 import {
   createBoardThumbnail,
   installPlayerCards,
@@ -39,6 +40,10 @@ registerViewer(
           ctx.move(m);
         }),
     });
+    const stopUndoMessages = listenPlatformUndoMessages(
+      window,
+      (available, expiresAt) => ui.setUndoAvailable(available, expiresAt),
+    );
     const thumbnail = createBoardThumbnail(ctx.target),
       removeCards = installPlayerCards(ctx.target, ctx);
     function info() {
@@ -90,6 +95,7 @@ registerViewer(
         ui.setUndoAvailable(available);
       },
       onError(e) {
+        ui.setUndoPending(false);
         clearTimeout(timeout);
         pending?.reject(e);
         pending = undefined;
@@ -135,6 +141,7 @@ registerViewer(
           "#8bcbd4",
         ),
       destroy() {
+        stopUndoMessages();
         localization.destroy();
         clearTimeout(timeout);
         pending?.resolve();

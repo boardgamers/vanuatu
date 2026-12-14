@@ -1071,6 +1071,129 @@ export function rankings(s) {
 export const currentPlayer = (s) => (s.finished ? undefined : s.actor);
 export const round = (s) => s.round;
 export const logLength = (s) => s._frames.length;
+// Compare JSON game data without depending on property insertion order.
+function sameState(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const keys = Object.keys(a);
+  return (
+    keys.length === Object.keys(b).length &&
+    keys.every((key) => Object.hasOwn(b, key) && sameState(a[key], b[key]))
+  );
+}
+function undoGame(s) {
+  return (
+    s?.finished === false &&
+    Array.isArray(s.players) &&
+    s.players.length >= 2 &&
+    s.players.length <= 5 &&
+    s.players.every((p) => p && (p.rest === null || REST.includes(p.rest))) &&
+    Number.isInteger(s.actor) &&
+    s.actor >= 0 &&
+    s.actor < s.players.length &&
+    typeof s._seed === "string" &&
+    Number.isSafeInteger(s._rng) &&
+    s._rng >= 0 &&
+    s._setup?.count === s.players.length &&
+    Array.isArray(s._history) &&
+    Array.isArray(s._frames) &&
+    s._frames.length === s._history.length + 1 &&
+    [
+      "events",
+      "_tileDeck",
+      "_touristDeck",
+      "_demandDeck",
+      "_demandDiscards",
+      "_restAvailable",
+      "upcoming",
+      "characters",
+    ].every((key) => Array.isArray(s[key]))
+  );
+}
+function undoInformationUnchanged(before, after, player) {
+  // Public resource consumption (fish, treasure, tourists, filled demand slots)
+  // is safe. Drawing from even an unshuffled hidden deck is not.
+  if (
+    [
+      "_seed",
+      "_rng",
+      "_tileDeck",
+      "_touristDeck",
+      "_demandDeck",
+      "_demandDiscards",
+      "_restAvailable",
+    ].some((key) => !sameState(before[key], after[key])) ||
+    before.round !== after.round ||
+    before.phase === "rest" ||
+    after.phase === "rest" ||
+    !sameState(
+      before.players.map((p) => p.rest),
+      after.players.map((p) => p.rest),
+    ) ||
+    after.upcoming.some((tile) => !before.upcoming.includes(tile)) ||
+    after.characters.some(
+      (character) =>
+        !before.characters.includes(character) &&
+        !before.players.some((p) => p.character === character),
+    )
+  )
+    return false;
+  // Automatic retrieval is executed inside a single history entry. Its events,
+  // not just _history, must be checked for actions by another seat.
+  return after.events
+    .slice(before.events.length)
+    .every(
+      (event) =>
+        (event.p === undefined || event.p === player) &&
+        !["rest", "restBonus", "round"].includes(event.type) &&
+        !(event.type === "action" && event.action === "rest"),
+    );
+}
+/** BGS async handoff eligibility; the platform owns the undo time window. */
+export function canUndoMove(before, after, player) {
+  try {
+    if (
+      !undoGame(before) ||
+      !undoGame(after) ||
+      !Number.isInteger(player) ||
+      player < 0 ||
+      player >= before.players.length ||
+      before.players.length !== after.players.length ||
+      before.players[player].dropped ||
+      after.players[player].dropped ||
+      before.players.some(
+        (seat, p) => seat.dropped !== after.players[p].dropped,
+      ) ||
+      currentPlayer(before) !== player ||
+      currentPlayer(after) === player ||
+      logLength(after) <= logLength(before) ||
+      !sameState(
+        before._history,
+        after._history.slice(0, before._history.length),
+      ) ||
+      !undoInformationUnchanged(before, after, player)
+    )
+      return false;
+    const added = after._history.slice(before._history.length);
+    if (!added.every((entry) => entry?.p === player)) return false;
+
+    // Verify the exact BGS rollback boundary, and validate every intermediate
+    // move, not merely the endpoints of a possibly batched transition.
+    let restored = replay(after, { to: logLength(before) });
+    if (!sameState(restored, before)) return false;
+    for (const entry of added) {
+      if (currentPlayer(restored) !== player) return false;
+      const next = applyMove(restored, entry.move, player);
+      if (!undoInformationUnchanged(restored, next, player)) return false;
+      restored = next;
+    }
+    return sameState(restored, after);
+  } catch {
+    // Stripped, malformed, incompatible or non-replayable saves fail closed.
+    return false;
+  }
+}
 export const timeIncrements = (s) => s.increments;
 export const canMoveOutOfTurn = (s, m, p) =>
   !s.finished && !!s.players[p] && ["beg", "treasure"].includes(m?.type);
@@ -1144,18 +1267,36 @@ export function replay(s, { to = logLength(s) } = {}) {
     s.boardLayout ?? 1,
   );
   for (const h of s._history.slice(0, to - 1)) {
+    const savedPlayers = s._frames[r._history.length + 1]?.players;
     // Old history entries predate the setting and always retrieved automatically.
     r.players.forEach((p, i) => {
-      p.settings = { ...p.settings, autoRetrieve: h.autoRetrieve?.[i] ?? true };
+      const saved = savedPlayers?.[i];
+      if (saved) {
+        p.name = saved.name;
+        p.dropped = saved.dropped;
+      }
+      p.settings = {
+        ...(saved?.settings ?? p.settings),
+        autoRetrieve: h.autoRetrieve?.[i] ?? true,
+      };
     });
     // Replay owns this fresh state; cloning its accumulated frames per move is quadratic.
     applyMoveInPlace(r, h.move, h.p);
+    // Settings affect execution, but their default must not materialize in the
+    // restored save or its frames. Preserve the metadata shape of each boundary.
+    savedPlayers?.forEach((saved, i) => {
+      for (const p of [r.players[i], r._frames.at(-1).players[i]]) {
+        if (Object.hasOwn(saved, "settings")) p.settings = copy(saved.settings);
+        else delete p.settings;
+      }
+    });
   }
   if (s.achievementMode) r.achievementMode = s.achievementMode;
   s.players.forEach((p, i) => {
     r.players[i].name = p.name;
     r.players[i].dropped = p.dropped;
-    r.players[i].settings = copy(p.settings ?? {});
+    if (Object.hasOwn(p, "settings")) r.players[i].settings = copy(p.settings);
+    else delete r.players[i].settings;
   });
   return r;
 }

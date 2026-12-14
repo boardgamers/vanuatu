@@ -19,6 +19,13 @@ import { FIRST_HELP, RETRIEVE_CHOICE } from "./learning.js";
 import { EXTEND_WHO, EXTEND_HOW, REMAINING_TILES } from "./learning.js";
 import { createRenderer } from "./dom.js";
 import {
+  EMPTY_PLATFORM_UNDO,
+  mergePlatformUndo,
+  isPlatformUndoActive,
+  remainingUndoSeconds,
+  nextCountdownTickMs,
+} from "./platform-undo.js";
+import {
   ACTIONS,
   CHARACTERS,
   TILES,
@@ -109,7 +116,9 @@ export function mountGame(target, options = {}) {
     sound = false,
     animations = true,
     autoRetrieve = false,
-    undoAvailable = false,
+    platformUndo = EMPTY_PLATFORM_UNDO,
+    undoPending = false,
+    undoTimer,
     revision,
     stateKey,
     focusReturn;
@@ -633,6 +642,28 @@ export function mountGame(target, options = {}) {
     }
     return boardHtml;
   }
+  function scheduleUndoTick() {
+    clearTimeout(undoTimer);
+    undoTimer = undefined;
+    const expiresAt = platformUndo.expiresAt;
+    if (!platformUndo.available || expiresAt === null) return;
+    const delay = nextCountdownTickMs(expiresAt);
+    if (delay === null) {
+      render(); // The offer has expired even if BGS has not sent a false callback yet.
+      return;
+    }
+    undoTimer = setTimeout(() => {
+      const remaining = remainingUndoSeconds(platformUndo);
+      if (remaining === 0) {
+        undoTimer = undefined;
+        render();
+      } else {
+        const badge = play.querySelector("[data-undo-countdown]");
+        if (badge) badge.textContent = `${remaining}s`;
+        scheduleUndoTick();
+      }
+    }, delay);
+  }
   function render() {
     if (!s) {
       play.innerHTML = `<p class="loading">${t("connected")}</p>`;
@@ -650,7 +681,7 @@ export function mountGame(target, options = {}) {
             .filter((m) => m.type === "place" && m.tile === tile)
             .map((m) => m.cell)
         : actualTargets();
-    const html = `<header class="game-header"><div class="brand">${btn("🏝️ Vanuatu", "data-boardgame", "wordmark")}<div class="game-credits"><span>Designed by Alain Epron</span><span>Published by Quined Games</span></div></div><div class="round-track" aria-label="${t("round")} ${s.round}/8">${Array.from({ length: 8 }, (_, i) => `<span title="${t("round")} ${i + 1}/8" class="${i + 1 === s.round ? "current" : i + 1 < s.round ? "past" : ""}">${i + 1}</span>`).join("")}</div><nav class="header-tools">${undoAvailable && enabled && !analysis ? titled(t("undoMove"), icon("undo"), "data-undo-move", "icon-button") : ""}${analysis || !options.chat ? "" : titled(t("chat"), `${icon("chat")}<span class="unread-badge" hidden></span>`, 'data-activity="chat"', "icon-button")}${titled(t("journal"), icon("journal"), 'data-activity="journal"', "icon-button")}${titled(t("colorBlind"), icon("colorBlind"), `data-color-blind aria-pressed="${colorBlind}"`, "icon-button")}${titled(t("help"), icon("help"), "data-help", "icon-button")}${titled(t("full"), icon("fullscreen"), "data-fullscreen", "icon-button")}</nav></header>
+    const html = `<header class="game-header"><div class="brand">${btn("🏝️ Vanuatu", "data-boardgame", "wordmark")}<div class="game-credits"><span>Designed by Alain Epron</span><span>Published by Quined Games</span></div></div><div class="round-track" aria-label="${t("round")} ${s.round}/8">${Array.from({ length: 8 }, (_, i) => `<span title="${t("round")} ${i + 1}/8" class="${i + 1 === s.round ? "current" : i + 1 < s.round ? "past" : ""}">${i + 1}</span>`).join("")}</div><nav class="header-tools">${isPlatformUndoActive(platformUndo) && !undoPending && enabled && !analysis ? titled(t("undoMove"), `${icon("undo")}${platformUndo.expiresAt === null ? "" : `<span class="undo-countdown" data-undo-countdown aria-hidden="true">${remainingUndoSeconds(platformUndo)}s</span>`}`, "data-undo-move", "icon-button") : ""}${analysis || !options.chat ? "" : titled(t("chat"), `${icon("chat")}<span class="unread-badge" hidden></span>`, 'data-activity="chat"', "icon-button")}${titled(t("journal"), icon("journal"), 'data-activity="journal"', "icon-button")}${titled(t("colorBlind"), icon("colorBlind"), `data-color-blind aria-pressed="${colorBlind}"`, "icon-button")}${titled(t("help"), icon("help"), "data-help", "icon-button")}${titled(t("full"), icon("fullscreen"), "data-fullscreen", "icon-button")}</nav></header>
   <div class="table">${dock()}<section class="sea-board" data-export-help-open="${exportHelpOpen}"><div class="sea-dashboard"><div class="market-info"><span class="fish-price" title="${esc(marketHelp)}">${icon("fish", marketHelp)} = ${token("coin", s.market, marketHelp)}</span><span title="${t("tourist")}">${token("tourist", s.tourists, `${"Tourists available this round"}: ${s.tourists}`)}</span>${s.waterCountdown !== null ? `<span title="${t("waterLeft")}">${token("water", s.waterCountdown, `${t("waterLeft")}: ${s.waterCountdown}`)}</span>` : ""}${titled("Export goods", icon("buy"), `data-export-help aria-expanded="${exportHelpOpen}"`, "export-help-toggle icon-button")}</div><div class="trade-info">${tradeShips()}${exportReference(colorBlind)}</div></div><div class="map-scroll"><div class="map-canvas">${renderBoard(targets)}</div></div><div class="map-3d"></div><div class="map-tools"><span class="map-view-switch">${btn("2D", `data-map-view="2d" aria-pressed="${mapView === "2d"}"`)}${btn("3D", `data-map-view="3d" aria-pressed="${mapView === "3d"}" ${threeUnavailable ? "disabled" : ""}`)}</span><span class="three-tools">${titled(translateText("Overview", lang), icon("overview"), "data-three-home", "icon-button")}${titled("Zoom out", icon("zoomOut"), "data-three-out", "icon-button")}${titled("Zoom in", icon("zoom"), "data-three-in", "icon-button")}</span>${titled("Zoom out", icon("zoomOut"), "data-zoom-out", "icon-button")}${titled("Zoom in", icon("zoom"), "data-zoom-in", "icon-button")}</div>${s.upcoming.length && s.phase !== "expand" ? titled(t("next"), `${s.upcoming.map((id) => tilePreviewSvg(id, { t, colorBlind, language: lang, prefix: "upcoming-" + id })).join("")}${icon("zoom", t("next"))}`, "data-upcoming", "upcoming") : ""}${trayHtml}</section></div><section class="players">${s.players.map(playerCard).join("")}</section><footer class="play-footer"><span title="${"Automatic conversion"}">${token("coin", 10)} → ${token("point", 5)}</span>${btn(t("help"), "data-help", "text-button")}</footer>`;
     // Patch in place so cached SVG tile images and focused controls survive
     // preference changes and incoming state updates.
@@ -845,6 +876,15 @@ export function mountGame(target, options = {}) {
         return;
       }
       if ("undoMove" in d) {
+        if (
+          !enabled ||
+          analysis ||
+          undoPending ||
+          !isPlatformUndoActive(platformUndo)
+        )
+          return;
+        undoPending = true;
+        render();
         options.onUndo?.();
         return;
       }
@@ -1175,10 +1215,22 @@ export function mountGame(target, options = {}) {
       enabled = v;
       render();
     },
-    // BGS takes back the player's last move in games against bots (protocol `undo`).
-    setUndoAvailable(v) {
-      if (undoAvailable === v) return;
-      undoAvailable = v;
+    // The protocol callback and parent message can arrive in either order.
+    setUndoAvailable(available, expiresAt) {
+      const next = mergePlatformUndo(platformUndo, available, expiresAt);
+      if (
+        next.available === platformUndo.available &&
+        next.expiresAt === platformUndo.expiresAt
+      )
+        return;
+      platformUndo = next;
+      if (!available) undoPending = false;
+      scheduleUndoTick();
+      render();
+    },
+    setUndoPending(pending) {
+      if (undoPending === pending) return;
+      undoPending = pending;
       render();
     },
     setSettings(settings) {
@@ -1234,6 +1286,7 @@ export function mountGame(target, options = {}) {
       }
     },
     destroy() {
+      clearTimeout(undoTimer);
       events.abort();
       mapZoom.destroy();
       tradeTransition.destroy();

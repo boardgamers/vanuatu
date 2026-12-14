@@ -67,6 +67,7 @@ function assertBlocked(step) {
 
 const two = trace(2);
 const three = trace(3);
+const waters = trace(3, { risingWaters: true, limit: 45 });
 
 // Pick independently produced turns rather than substituting synthetic moves
 // into a saved state: each example must be recognized by availableMoves.
@@ -163,6 +164,46 @@ test("deck draws and round transitions are not undoable, even with a handoff", (
   assertBlocked(replenish);
 });
 
+test("a real end-of-round export demand reveal blocks undo", () => {
+  const reveal = three.find(
+    (step) =>
+      handoff(step) &&
+      step.after.round === step.before.round + 1 &&
+      step.before.demands.some((d) => d.filled.every(Boolean)) &&
+      step.after._demandDeck.length < step.before._demandDeck.length,
+  );
+  assert.ok(reveal, "expected a fulfilled export demand to be replaced");
+  assert.ok(
+    reveal.after.demands.some(
+      (d) => !reveal.before.demands.some((old) => old.id === d.id),
+    ),
+    "the newly exposed demand must be visible",
+  );
+  assertBlocked(reveal);
+});
+
+test("an actual completed game's final handoff cannot be undone", () => {
+  // Reuse the end of the three-player trace instead of simulating a second game.
+  let state = three.at(-1).after;
+  let final;
+  for (let i = 0; i < 100 && !state.finished; i++) {
+    const before = state;
+    const player = state.actor;
+    state = E.moveAI(state, player);
+    if (state.finished) final = { before, after: state, player };
+  }
+  assert.ok(final, "seeded legal play must reach final scoring");
+  assert.equal(final.before.round, 8);
+  assert.equal(final.after.phase, "ended");
+  assert.equal(final.after.actor, undefined);
+  assert.ok(
+    final.after.events
+      .slice(final.before.events.length)
+      .some((e) => e.type === "end"),
+  );
+  assertBlocked(final);
+});
+
 test("public character choice is safe; private rest choice/disclosure cannot undo", () => {
   const character = two.find(
     (step) => step.move.type === "character" && handoff(step),
@@ -187,11 +228,33 @@ test("public character choice is safe; private rest choice/disclosure cannot und
 });
 
 test("Rising Waters round-boundary RNG rolls are not undoable", () => {
-  const rolled = trace(3, { risingWaters: true, limit: 45 }).find(
+  const rolled = waters.find(
     (step) => step.after._rng > step.before._rng && step.after.round === 2,
   );
   assert.ok(rolled, "round two should roll a water countdown");
   assertBlocked(rolled);
+});
+
+test("a deterministic Rising Waters countdown decrement remains undoable", () => {
+  const decrement = waters.find(
+    (step) =>
+      step.move.type === "act" &&
+      handoff(step) &&
+      step.before.round === step.after.round &&
+      step.before.waterCountdown > 1 &&
+      step.after.waterCountdown === step.before.waterCountdown - 1 &&
+      !step.after.waterTriggered &&
+      step.before._rng === step.after._rng &&
+      step.before.phase === "actions" &&
+      step.after.phase === "actions" &&
+      JSON.stringify(secretDraws(step.before)) ===
+        JSON.stringify(secretDraws(step.after)),
+  );
+  assert.ok(
+    decrement,
+    "expected an action to tick down without flooding or rolling",
+  );
+  assertSafe(decrement);
 });
 
 test("player settings replay exactly when a handoff has no automatic retrieval", () => {
@@ -200,6 +263,40 @@ test("player settings replay exactly when a handoff has no automatic retrieval",
   );
   assert.ok(step);
   assertSafe(step);
+});
+
+test("replay restores exact names and settings after earlier metadata changes", () => {
+  let state = E.init(3, [], { characters: false }, "undo-metadata-history");
+  let safe;
+  for (let i = 0; i < 20; i++) {
+    if (i === 0) E.setPlayerMetaData(state, 0, { name: "Malia" });
+    if (i === 2) state = E.setPlayerSettings(state, 1, { autoRetrieve: false });
+    if (i === 5) E.setPlayerMetaData(state, 1, { name: "Iona" });
+    if (i === 7) state = E.setPlayerSettings(state, 1, { autoRetrieve: true });
+    const before = state;
+    const player = state.actor;
+    state = E.moveAI(state, player);
+    if (
+      i > 8 &&
+      handoff({ before, after: state, player }) &&
+      before.round === state.round &&
+      before.phase !== "rest" &&
+      state.phase !== "rest" &&
+      JSON.stringify(secretDraws(before)) === JSON.stringify(secretDraws(state))
+    ) {
+      safe = { before, after: state, player };
+      break;
+    }
+  }
+  assert.ok(safe, "expected a later legal handoff after metadata changes");
+  assert.equal(safe.before.players[0].name, "Malia");
+  assert.equal(safe.before.players[1].name, "Iona");
+  assert.equal(safe.before.players[1].settings.autoRetrieve, true);
+  assert.ok(
+    safe.before._history.some((h) => h.autoRetrieve?.[1] === false),
+    "an older history entry must have used the prior retrieval setting",
+  );
+  assertSafe(safe);
 });
 
 test("automatic retrieval of another player's markers blocks undo", () => {
@@ -248,6 +345,62 @@ test("dropped-player AI and out-of-turn free actions do not qualify", () => {
   assert.equal(E.canUndoMove(owner.before, free, other), false);
 });
 
+test("dropped seats cannot request undo and seat-status changes invalidate an offer", () => {
+  const before = E.init(3, [], { characters: false }, "undo-dropped-seat");
+  const player = before.actor;
+  before.players[player].dropped = true;
+  // Reproduce a dropped seat's standalone AI move, without an intervening
+  // opponent action that would otherwise independently disqualify the handoff.
+  const after = E.moveAI(before, player);
+  assert.notEqual(after.actor, player);
+  assert.equal(after._history.length, before._history.length + 1);
+  assert.deepEqual(E.replay(after, { to: E.logLength(before) }), before);
+  assertBlocked({ before, after, player });
+
+  const human = E.init(3, [], { characters: false }, "undo-dropped-seat");
+  const humanAfter = E.moveAI(human, player);
+  assertSafe({ before: human, after: humanAfter, player });
+  for (const seat of [player, (player + 1) % human.players.length]) {
+    const droppedBefore = structuredClone(human);
+    droppedBefore.players[seat].dropped = true;
+    assertBlocked({ before: droppedBefore, after: humanAfter, player });
+    const droppedAfter = structuredClone(humanAfter);
+    droppedAfter.players[seat].dropped = true;
+    assertBlocked({ before: human, after: droppedAfter, player });
+  }
+});
+
+test("a legal out-of-turn Beggar exchange cannot qualify for undo", () => {
+  const offer = two.find(
+    (step) =>
+      step.before.phase === "character" &&
+      step.before.characters.includes("beggar") &&
+      step.before.players[step.player].score > 0,
+  );
+  assert.ok(offer, "expected a scored player to be offered Beggar");
+  const player = offer.player;
+  const before = E.move(
+    offer.before,
+    { type: "character", character: "beggar" },
+    player,
+  );
+  assert.notEqual(before.actor, player);
+  const beg = E.availableMoves(before, player).find((m) => m.type === "beg");
+  assert.ok(beg, "Beggar must be a legal out-of-turn free move");
+  assert.equal(E.canMoveOutOfTurn(before, beg, player), true);
+  const after = E.move(before, beg, player);
+  assert.equal(after.actor, before.actor);
+  assert.equal(
+    after.players[player].score,
+    before.players[player].score - beg.amount,
+  );
+  assert.equal(
+    after.players[player].money,
+    before.players[player].money + beg.amount,
+  );
+  assertBlocked({ before, after, player });
+});
+
 test("invalid, stripped, ended and fabricated histories fail closed without throwing", () => {
   const step = three.find(
     (candidate) => action(candidate) === "sail" && handoff(candidate),
@@ -264,6 +417,11 @@ test("invalid, stripped, ended and fabricated histories fail closed without thro
   bad(before, E.stripSecret(after, player));
   bad(before, after, (player + 1) % before.players.length);
   bad(before, after, -1);
+  bad(before, after, before.players.length);
+  bad(before, after, 0.5);
+  bad(before, after, NaN);
+  bad(before, { ...after, players: after.players.slice(0, -1) });
+  bad({ ...before, players: before.players.slice(0, -1) }, after);
   bad(before, before);
   bad({ ...before, finished: true }, after);
   bad(before, { ...after, finished: true });

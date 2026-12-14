@@ -235,6 +235,21 @@
 .vanuatu .header-tools button {
   position: relative;
 }
+.vanuatu .undo-countdown {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  min-width: 22px;
+  padding: 2px 3px;
+  border-radius: 9px;
+  background: #285c60;
+  color: #fff8e8;
+  font-size: 10px;
+  font-weight: 750;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
 .vanuatu .header-tools .icon-button[aria-pressed="true"] {
   background: #dce9d9;
   box-shadow: inset 0 0 0 1px #6c9182;
